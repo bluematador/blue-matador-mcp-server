@@ -35,13 +35,10 @@ jobs:
         run: npm publish
 
       - name: Create GitHub Release
-        uses: actions/create-release@v1
+        run: gh release create "$GITHUB_REF_NAME" --title "Release $GITHUB_REF_NAME" --notes "$NOTES"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
-          body: |
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |-
             ## Installation
 
             ### NPM (Recommended)
@@ -72,5 +69,3 @@ jobs:
             - ❌ Claude Web, ChatGPT, other AI platforms
 
             See the [README](README.md) for detailed usage instructions.
-          draft: false
-          prerelease: false
