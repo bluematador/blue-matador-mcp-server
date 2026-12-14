@@ -3,6 +3,7 @@
 import { Server, ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import type { CallToolResult, ListToolsResult, Tool, ToolAnnotations } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { createRequire } from 'node:module';
 
 import { BluematadorApiClient } from './api-client.js';
 import {
@@ -187,6 +188,9 @@ function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<
   return lines.join('\n');
 }
 
+// Resolves to the package root from both src/ (tsx) and dist/ (published build).
+const PACKAGE_VERSION: string = createRequire(import.meta.url)('../package.json').version;
+
 // Tool arguments that carry credentials. integrationId is the VictorOps REST key and sourceInstance the SquadCast webhook URL.
 const SECRET_ARGS = ['apiKey', 'apikey', 'secret', 'password', 'serviceSecret', 'secretAccessKey', 'integrationId', 'sourceInstance'];
 
@@ -239,7 +243,7 @@ class BluematadorMCPServer {
     const server = new Server(
       {
         name: 'bluematador-mcp-server',
-        version: '1.0.0',
+        version: PACKAGE_VERSION,
       },
       {
         capabilities: {
