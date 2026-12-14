@@ -63,10 +63,7 @@ export interface Event {
     label: string;
     text: string;
     tags: Array<{ key: string; value: string }>;
-    ref: {
-      arn: string;
-      refType: string;
-    };
+    ref?: ResourceRef;
   };
   links: Array<{
     linkType: string;
@@ -288,9 +285,11 @@ export interface MetricGraph {
 }
 
 // Mutes
+// A typed resource reference: refType plus that type's fields (arn for aws_arn, id for azure_id, kind and uid for kube, ...).
 export interface ResourceRef {
-  arn: string;
   refType: string;
+  arn?: string;
+  [field: string]: unknown;
 }
 
 export interface MonitorsMuteRuleMap {
@@ -311,6 +310,8 @@ export interface CreateMuteRuleData {
   regions?: string[];
   monitors?: MonitorsMuteRuleMap;
   schedule?: MuteRuleSchedule;
+  name?: string;
+  description?: string;
 }
 
 export interface MuteRule {
@@ -322,6 +323,8 @@ export interface MuteRule {
   monitors?: MonitorsMuteRuleMap;
   schedule?: MuteRuleSchedule;
   active: boolean;
+  name?: string;
+  description?: string;
 }
 
 export interface MuteOptions {

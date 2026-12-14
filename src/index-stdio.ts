@@ -25,7 +25,8 @@ import {
   GroupSeries,
   EventCounts,
   Event,
-  MuteRule
+  MuteRule,
+  ResourceRef
 } from './types.js';
 
 const READ_ONLY: ToolAnnotations = { readOnlyHint: true, openWorldHint: true };
@@ -135,6 +136,108 @@ function describeMuteScope(rule: MuteRule): string {
   return monitors.length > 0 ? `only monitors ${monitors.join(', ')}` : 'all monitors';
 }
 
+// Event and mute rule resources are typed refs; only aws_arn carries an ARN.
+function describeRef(ref?: ResourceRef): string {
+  if (!ref) return 'none';
+  if (typeof ref.arn === 'string') return ref.arn;
+  if (ref.refType === 'azure_id' && typeof ref.id === 'string') return ref.id;
+  const fields = Object.entries(ref).filter(([key]) => key !== 'refType').map(([key, value]) => `${key}=${value}`);
+  return fields.length > 0 ? fields.join(', ') : 'none';
+}
+
+function wildcardMatches(pattern: string, value: string): boolean {
+  const regex = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${regex}$`, 's').test(value);
+}
+
+function sameRef(a: ResourceRef, b: ResourceRef): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => (a[key] ?? null) === (b[key] ?? null));
+}
+
+// The events API shows EC2 instances, EBS volumes and Route53 zones as ARNs (convertRefs), while mute rules keep the
+// stored ref. This rebuilds the stored ref. EC2 and EBS ARNs may have account and region swapped, so the 12-digit field is the account.
+const ROUTE53_ZONE_ARN_PREFIX = 'arn:aws:route53:::hostedzone/';
+
+function storedRef(ref: ResourceRef): ResourceRef | undefined {
+  if (ref.refType !== 'aws_arn' || typeof ref.arn !== 'string') return undefined;
+  const arn = ref.arn;
+  if (arn.startsWith(ROUTE53_ZONE_ARN_PREFIX)) return { refType: 'route53_zone', id: arn.slice(ROUTE53_ZONE_ARN_PREFIX.length) };
+  const match = /^arn:aws:ec2:([^:]*):([^:]*):(instance|volume)\/(.+)$/.exec(arn);
+  if (!match) return undefined;
+  const [, first, second, kind, id] = match;
+  const firstIsAccount = /^\d{12}$/.test(first);
+  return {
+    refType: kind === 'instance' ? 'ec2' : 'ebs',
+    accountId: firstIsAccount ? first : second,
+    region: firstIsAccount ? second : first,
+    [kind === 'instance' ? 'instanceId' : 'volumeId']: id,
+  };
+}
+
+// Mirrors the backend: aws_arn and azure_id rules may use * and ? wildcards, other ref types must be equal.
+function ruleCoversRef(rule: ResourceRef, eventRef: ResourceRef): boolean {
+  const ref = storedRef(eventRef) ?? eventRef;
+  if (rule.refType !== ref.refType) return false;
+  const field = rule.refType === 'aws_arn' ? 'arn' : rule.refType === 'azure_id' ? 'id' : undefined;
+  if (!field) return sameRef(rule, ref);
+  const pattern = rule[field];
+  const value = ref[field];
+  return typeof pattern === 'string' && typeof value === 'string' && wildcardMatches(pattern, value);
+}
+
+const EVENTS_SHOWN = 100;
+
+function formatEventLine(event: Event): string {
+  const resource = event.source?.label || event.source?.text || describeRef(event.source?.ref);
+  const flags = [event.closed ? `closed ${event.closed}` : '', event.muted ? 'muted' : '', event.hidden ? 'hidden' : ''].filter(Boolean);
+  return `- ${event.opened} ${event.typeText} (${event.severity}) on ${resource}: ${event.summaryText} [ID ${event.id}${flags.map((flag) => `, ${flag}`).join('')}]`;
+}
+
+function formatEventList(events: Event[]): string {
+  const sorted = [...events].sort((a, b) => Date.parse(b.opened) - Date.parse(a.opened));
+  const lines = sorted.slice(0, EVENTS_SHOWN).map(formatEventLine);
+  if (sorted.length > EVENTS_SHOWN) {
+    lines.push(`- ${sorted.length - EVENTS_SHOWN} older events not shown. Narrow the time range or filter by project, or use get_active_events_summary for counts.`);
+  }
+  return lines.join('\n');
+}
+
+// Notification fields that identify where alerts go. Keys, secrets and webhook URLs are never shown.
+const NOTIFICATION_TARGET_FIELDS = ['name', 'email', 'topicArn', 'channelName', 'serviceName', 'account'];
+
+function describeNotificationTarget(data: Record<string, unknown>): string {
+  return NOTIFICATION_TARGET_FIELDS
+    .filter((field) => typeof data[field] === 'string' && data[field] !== '')
+    .map((field) => `${field}: ${data[field]}`)
+    .join(', ');
+}
+
+const ERROR_BODY_SHOWN = 500;
+
+function describeErrorBody(data: unknown): string | undefined {
+  if (data === undefined || data === null || data === '') return undefined;
+  if (typeof data === 'object') {
+    const { message, error } = data as { message?: unknown; error?: unknown };
+    if (typeof message === 'string' && message !== '') return message;
+    if (typeof error === 'string' && error !== '') return error;
+    if (message === '' || error === '') return undefined;
+  }
+  const text = typeof data === 'string' ? data : JSON.stringify(data);
+  if (/^\s*</.test(text)) return undefined; // an HTML error page says nothing the status does not
+  return text.length > ERROR_BODY_SHOWN ? `${text.slice(0, ERROR_BODY_SHOWN)}...` : text;
+}
+
+function errorHint(status: number | undefined, code: string | undefined): string | undefined {
+  if (status === 401) return 'Check that BLUEMATADOR_API_KEY is correct and has not been revoked.';
+  if (status === 403) return 'The API key may not have access to this account or action. Check BLUEMATADOR_ACCOUNT_ID.';
+  if (status === 404) return 'Check that the ID exists in this account.';
+  if (status === 429) return 'Too many requests. Wait a few seconds and try again.';
+  if (status !== undefined && status >= 500) return 'The Blue Matador API had a problem. Try again in a few minutes.';
+  if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'ETIMEDOUT') return 'Check the network connection and BLUEMATADOR_BASE_URL.';
+  return undefined;
+}
+
 function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<MuteRule>, days: number): string {
   const source = event.source;
   const lines = [
@@ -145,7 +248,7 @@ function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<
     `Muted by Bluematador: ${event.muted ? 'yes' : 'no'}${event.hidden ? ' (hidden)' : ''}`,
     '',
     `Resource: ${source?.label || source?.text || 'unknown'}`,
-    `ARN: ${source?.ref?.arn ?? 'none'}`,
+    `Resource ID: ${describeRef(source?.ref)}`,
     `Type: ${source?.ref?.refType ?? 'unknown'}`,
   ];
   if (source?.tags?.length) {
@@ -177,9 +280,13 @@ function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<
 
   lines.push('');
   if (mutes.kind === 'found') {
-    lines.push(mutes.items.length > 0 ? 'Mute rules scoped to this resource ARN:' : 'No mute rules scoped to this resource ARN.');
+    lines.push(mutes.items.length > 0 ? 'Mute rules scoped to this resource:' : 'No mute rules scoped to this resource.');
     lines.push(...mutes.items.map((rule) => `- ${rule.id}: ${rule.hide ? 'hides' : 'mutes'} ${describeMuteScope(rule)}`));
     lines.push('Rules scoped by project, region, or monitor alone are not checked here. "Muted by Bluematador" above is the API\'s own answer.');
+    const stored = source?.ref ? storedRef(source.ref) : undefined;
+    if (stored) {
+      lines.push(`To mute this resource, pass resource ${JSON.stringify(stored)}, not this ARN: a mute rule on the ARN never applies.`);
+    }
   } else {
     lines.push(`Mute rules were not checked: ${mutes.reason}`);
   }
@@ -192,7 +299,7 @@ function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<
 const PACKAGE_VERSION: string = createRequire(import.meta.url)('../package.json').version;
 
 // Tool arguments that carry credentials. integrationId is the VictorOps REST key and sourceInstance the SquadCast webhook URL.
-const SECRET_ARGS = ['apiKey', 'apikey', 'secret', 'password', 'serviceSecret', 'secretAccessKey', 'integrationId', 'sourceInstance'];
+const SECRET_ARGS = ['apiKey', 'apikey', 'secret', 'password', 'serviceSecret', 'accessKeyId', 'secretAccessKey', 'integrationId', 'sourceInstance'];
 
 function withAnnotations(tools: Tool[]): Tool[] {
   return tools.map((tool) => ({
@@ -256,187 +363,22 @@ class BluematadorMCPServer {
     return server;
   }
 
-  private formatResourceInfo(source: any): string {
-    if (!source) return '🔍 Resource: Unknown';
-
-    // Detect resource type and get appropriate icon
-    const { icon, serviceType } = this.getResourceTypeInfo(source);
-
-    let resourceInfo = `${icon} **${serviceType}:** ${source.label || source.text || 'Unknown'}\n`;
-
-    // Add ARN or Azure ID
-    if (source.ref && source.ref.arn) {
-      const refType = source.ref.refType || 'resource';
-      const isAzure = refType.toLowerCase().includes('azure') || source.ref.arn.includes('azure');
-      const arnIcon = isAzure ? '🔷' : '🟠';
-      resourceInfo += `${arnIcon} **${isAzure ? 'Azure ID' : 'ARN'}:** ${source.ref.arn}\n`;
-    }
-
-    // Add tags/labels (show most important ones first)
-    if (source.tags && source.tags.length > 0) {
-      const importantTags = source.tags.filter((tag: any) =>
-        ['Name', 'Environment', 'Project', 'Owner', 'Application'].includes(tag.key)
-      );
-      const otherTags = source.tags.filter((tag: any) =>
-        !['Name', 'Environment', 'Project', 'Owner', 'Application'].includes(tag.key)
-      );
-
-      const allTags = [...importantTags, ...otherTags];
-      const tagList = allTags
-        .map((tag: any) => `${tag.key}=${tag.value}`)
-        .join(', ');
-      resourceInfo += `🏷️ **Tags:** ${tagList}\n`;
-    }
-
-    // Add additional descriptive text if different from label
-    if (source.text && source.text !== source.label) {
-      resourceInfo += `📋 **Details:** ${source.text}`;
-    }
-
-    return resourceInfo.trim();
-  }
-
-  private getResourceTypeInfo(source: any): { icon: string; serviceType: string } {
-    const arn = (source.ref && source.ref.arn) ? source.ref.arn : '';
-    const label = source.label || '';
-
-    // AWS Services
-    if (arn.includes(':ec2:')) {
-      if (arn.includes(':instance/')) return { icon: '🖥️', serviceType: 'EC2 Instance' };
-      if (arn.includes(':volume/')) return { icon: '💾', serviceType: 'EBS Volume' };
-      if (arn.includes(':security-group/')) return { icon: '🛡️', serviceType: 'Security Group' };
-      if (arn.includes(':vpc/')) return { icon: '🌐', serviceType: 'VPC' };
-      if (arn.includes(':subnet/')) return { icon: '🔀', serviceType: 'Subnet' };
-    }
-
-    if (arn.includes(':rds:')) return { icon: '🗄️', serviceType: 'RDS Database' };
-    if (arn.includes(':s3:')) return { icon: '🪣', serviceType: 'S3 Bucket' };
-    if (arn.includes(':sqs:')) return { icon: '📬', serviceType: 'SQS Queue' };
-    if (arn.includes(':lambda:')) return { icon: '⚡', serviceType: 'Lambda Function' };
-    if (arn.includes(':route53:')) return { icon: '🌍', serviceType: 'Route53 Zone' };
-    if (arn.includes(':elasticloadbalancing:')) return { icon: '⚖️', serviceType: 'Load Balancer' };
-    if (arn.includes(':ecs:')) return { icon: '📦', serviceType: 'ECS Service' };
-    if (arn.includes(':eks:')) return { icon: '☸️', serviceType: 'EKS Cluster' };
-    if (arn.includes(':cloudfront:')) return { icon: '🌐', serviceType: 'CloudFront Distribution' };
-    if (arn.includes(':sns:')) return { icon: '📢', serviceType: 'SNS Topic' };
-    if (arn.includes(':dynamodb:')) return { icon: '⚡', serviceType: 'DynamoDB Table' };
-    if (arn.includes(':redshift:')) return { icon: '🔺', serviceType: 'Redshift Cluster' };
-
-    // Azure Services
-    if (arn.includes('/Microsoft.Compute/virtualMachines/')) return { icon: '🖥️', serviceType: 'Azure VM' };
-    if (arn.includes('/Microsoft.Storage/storageAccounts/')) return { icon: '🪣', serviceType: 'Storage Account' };
-    if (arn.includes('/Microsoft.Sql/servers/')) return { icon: '🗄️', serviceType: 'Azure SQL' };
-    if (arn.includes('/Microsoft.Web/sites/')) return { icon: '🌐', serviceType: 'App Service' };
-    if (arn.includes('/Microsoft.ContainerService/')) return { icon: '☸️', serviceType: 'AKS Cluster' };
-    if (arn.includes('/Microsoft.Network/')) return { icon: '🔀', serviceType: 'Network Resource' };
-
-    // Generic fallback
-    if (arn.includes('azure')) return { icon: '🔷', serviceType: 'Azure Resource' };
-    if (arn.includes('aws')) return { icon: '🟠', serviceType: 'AWS Resource' };
-
-    return { icon: '🔍', serviceType: 'Resource' };
-  }
-
-  private formatDetailedError(error: any, toolName: string, args: any): string {
-    const timestamp = new Date().toISOString();
-    let errorInfo = `\n🔍 **Error Details:**\n`;
-    errorInfo += `📅 **Time:** ${timestamp}\n`;
-    errorInfo += `🛠️ **Tool:** ${toolName}\n`;
-
-    // HTTP status information
-    const status = error.status || (error.response && error.response.status);
-    if (status) {
-      errorInfo += `📊 **HTTP Status:** ${status}\n`;
-    }
-
-    // Error message
-    const message = error.message || 'Unknown error';
-    errorInfo += `💬 **Error Message:** ${message}\n`;
-
-    // Response data if available
-    if (error.response && error.response.data) {
-      const responseData = typeof error.response.data === 'string'
-        ? error.response.data
-        : JSON.stringify(error.response.data, null, 2);
-
-      errorInfo += `📄 **Response Data:**\n\`\`\`\n${responseData}\n\`\`\`\n`;
-    }
-
-    // Request information (sanitized)
-    if (args) {
+  private formatError(error: any, label: string, args: any): string {
+    const status: number | undefined = error.status ?? error.response?.status;
+    const reason = describeErrorBody(error.response?.data) || (status ? error.response?.statusText : undefined) || error.message || 'Unknown error';
+    const lines = [`${label}${status ? ` (HTTP ${status})` : ''}: ${reason}`];
+    if (error.config?.url) lines.push(`Request: ${String(error.config.method ?? 'get').toUpperCase()} ${error.config.url}`);
+    if (error.code && !status) lines.push(`Network error: ${error.code}`);
+    if (args && Object.keys(args).length > 0) {
       const sanitizedArgs = { ...args };
       for (const key of SECRET_ARGS) {
         if (sanitizedArgs[key]) sanitizedArgs[key] = '***REDACTED***';
       }
-
-      errorInfo += `📋 **Request Parameters:**\n\`\`\`json\n${JSON.stringify(sanitizedArgs, null, 2)}\n\`\`\`\n`;
+      lines.push(`Arguments: ${JSON.stringify(sanitizedArgs)}`);
     }
-
-    // Error stack trace (development info)
-    if (error.stack) {
-      const stackLines = error.stack.split('\n').slice(0, 5); // First 5 lines only
-      errorInfo += `🔧 **Stack Trace (first 5 lines):**\n\`\`\`\n${stackLines.join('\n')}\n\`\`\`\n`;
-    }
-
-    // Network/Connection specific information
-    if (error.code) {
-      errorInfo += `🌐 **Error Code:** ${error.code}\n`;
-    }
-
-    if (error.config && error.config.url) {
-      errorInfo += `🔗 **Request URL:** ${error.config.url}\n`;
-    }
-
-    if (error.config && error.config.method) {
-      errorInfo += `📡 **HTTP Method:** ${error.config.method.toUpperCase()}\n`;
-    }
-
-    // Axios specific error information
-    if (error.response && error.response.headers) {
-      const contentType = error.response.headers['content-type'];
-      if (contentType) {
-        errorInfo += `📄 **Response Content-Type:** ${contentType}\n`;
-      }
-    }
-
-    // Request timeout information
-    if (error.timeout || error.code === 'ETIMEDOUT') {
-      errorInfo += `⏱️ **Timeout:** Request timed out\n`;
-    }
-
-    // Connection errors
-    if (error.code === 'ECONNREFUSED') {
-      errorInfo += `❌ **Connection:** Connection refused - API server may be down\n`;
-    }
-
-    if (error.code === 'ENOTFOUND') {
-      errorInfo += `❌ **DNS:** Could not resolve hostname\n`;
-    }
-
-    // Additional troubleshooting suggestions
-    errorInfo += `\n💡 **Troubleshooting Suggestions:**\n`;
-
-    if (status === 401) {
-      errorInfo += `- Verify your API key is correct and has not expired\n`;
-      errorInfo += `- Check if your account has the necessary permissions\n`;
-    } else if (status === 403) {
-      errorInfo += `- Your API key may not have permission for this resource\n`;
-      errorInfo += `- Check if the account ID is correct\n`;
-    } else if (status === 404) {
-      errorInfo += `- Verify the resource ID exists in your account\n`;
-      errorInfo += `- Check if the resource was recently deleted\n`;
-    } else if (status === 429) {
-      errorInfo += `- You're making requests too quickly - implement rate limiting\n`;
-      errorInfo += `- Wait a few seconds and try again\n`;
-    } else if (status >= 500) {
-      errorInfo += `- Bluematador API server is experiencing issues\n`;
-      errorInfo += `- Try again in a few minutes\n`;
-    } else if (error.code === 'ECONNREFUSED' || error.code === 'ENOTFOUND') {
-      errorInfo += `- Check your internet connection\n`;
-      errorInfo += `- Verify the API base URL is correct\n`;
-    }
-
-    return errorInfo;
+    const hint = errorHint(status, error.code);
+    if (hint) lines.push(hint);
+    return lines.join('\n');
   }
 
   private setupToolHandlers(server: Server): void {
@@ -646,7 +588,7 @@ class BluematadorMCPServer {
           },
           {
             name: 'get_event_context',
-            description: 'Everything needed to act on one event: the event and its details, the affected resource (ARN, type, tags), other events on the same resource, and mute rules that cover it. Use this before investigating or fixing an alert.',
+            description: 'Everything needed to act on one event: the event and its details, the affected resource (ID, type, tags), other events on the same resource, and mute rules that cover it. Use this before investigating or fixing an alert.',
             inputSchema: {
               type: 'object',
               properties: {
@@ -862,17 +804,23 @@ class BluematadorMCPServer {
                 },
                 resource: {
                   type: 'object',
-                  description: 'Specific resource to mute (optional)',
+                  description: 'Specific resource to mute (optional). Pass the resource reference as get_mute_resources lists it: refType plus that type\'s fields, e.g. {"refType": "aws_arn", "arn": "..."}, {"refType": "azure_id", "id": "..."}, {"refType": "kube", "kind": "...", "uid": "..."} or {"refType": "ec2", "accountId": "...", "region": "...", "instanceId": "..."}. EC2 instances, EBS volumes and Route53 zones need their ec2, ebs or route53_zone ref, not an ARN. aws_arn and azure_id values may use * and ? wildcards.',
                   properties: {
-                    arn: {
-                      type: 'string',
-                      description: 'Resource ARN/ID'
-                    },
                     refType: {
                       type: 'string',
-                      description: 'Resource reference type (e.g., aws_arn, azure_id)'
+                      description: 'Resource reference type (e.g., aws_arn, azure_id, kube, agent)'
                     }
-                  }
+                  },
+                  required: ['refType'],
+                  additionalProperties: true
+                },
+                name: {
+                  type: 'string',
+                  description: 'Short name for the rule (optional)'
+                },
+                description: {
+                  type: 'string',
+                  description: 'Why the rule exists (optional)'
                 },
                 projects: {
                   type: 'array',
@@ -1701,7 +1649,6 @@ class BluematadorMCPServer {
           };
         }
 
-        const errorDetails = this.formatDetailedError(error, name, args);
         const status = error.status || (error.response && error.response.status);
 
         let label = error.config ? 'API error' : 'Tool error';
@@ -1714,7 +1661,7 @@ class BluematadorMCPServer {
 
         return {
           isError: true,
-          content: [{ type: 'text', text: `${label}: ${errorDetails}` }]
+          content: [{ type: 'text', text: this.formatError(error, label, args) }]
         };
       }
     });
@@ -1888,22 +1835,11 @@ class BluematadorMCPServer {
       };
     }
 
-    const eventDetails = events.map(event => {
-      const resourceInfo = this.formatResourceInfo(event.source);
-      return `**${event.typeText}** (${event.severity})\n` +
-             `📝 ${event.summaryText}\n` +
-             `🕒 Opened: ${event.opened}\n` +
-             `${resourceInfo}\n` +
-             `🆔 Event ID: ${event.id}` +
-             (event.muted ? '\n🔇 Muted' : '') +
-             (event.hidden ? '\n👁️ Hidden' : '');
-    }).join('\n\n---\n\n');
-
     return {
       content: [
         {
           type: 'text',
-          text: `Found ${events.length} events opened between ${start} and ${end}${project ? ` for project ${project}` : ''}:\n\n---\n\n${eventDetails}`
+          text: `Found ${events.length} events opened between ${start} and ${end}${project ? ` for project ${project}` : ''}, newest first:\n${formatEventList(events)}`
         }
       ]
     };
@@ -1925,22 +1861,11 @@ class BluematadorMCPServer {
       };
     }
 
-    const eventDetails = events.map(event => {
-      const resourceInfo = this.formatResourceInfo(event.source);
-      return `**${event.typeText}** (${event.severity})\n` +
-             `📝 ${event.summaryText}\n` +
-             `🕒 Opened: ${event.opened}\n` +
-             `${resourceInfo}\n` +
-             `🆔 Event ID: ${event.id}` +
-             (event.muted ? '\n🔇 Muted' : '') +
-             (event.hidden ? '\n👁️ Hidden' : '');
-    }).join('\n\n---\n\n');
-
     return {
       content: [
         {
           type: 'text',
-          text: `Found ${events.length} active events${project ? ` for project ${project}` : ''}:\n\n---\n\n${eventDetails}`
+          text: `Found ${events.length} active events${project ? ` for project ${project}` : ''}, newest first:\n${formatEventList(events)}`
         }
       ]
     };
@@ -1985,23 +1910,23 @@ class BluematadorMCPServer {
       };
     }
 
-    const arn = event.source?.ref?.arn;
+    const ref = event.source?.ref;
     const failure = (result: PromiseRejectedResult) => String(result.reason?.message ?? result.reason);
-    const related: Lookup<Event> = !arn
-      ? { kind: 'skipped', reason: 'the event has no resource ARN.' }
+    const related: Lookup<Event> = !ref
+      ? { kind: 'skipped', reason: 'the event has no resource.' }
       : opened.status === 'rejected'
         ? { kind: 'failed', reason: failure(opened) }
         : {
             kind: 'found',
             items: opened.value
-              .filter((other) => other.id !== event.id && other.source?.ref?.arn === arn)
+              .filter((other) => other.id !== event.id && other.source?.ref !== undefined && sameRef(other.source.ref, ref))
               .sort((a, b) => Date.parse(b.opened) - Date.parse(a.opened)),
           };
-    const matchingMutes: Lookup<MuteRule> = !arn
-      ? { kind: 'skipped', reason: 'the event has no resource ARN.' }
+    const matchingMutes: Lookup<MuteRule> = !ref
+      ? { kind: 'skipped', reason: 'the event has no resource.' }
       : mutes.status === 'rejected'
         ? { kind: 'failed', reason: failure(mutes) }
-        : { kind: 'found', items: mutes.value.filter((rule) => rule.resource?.arn === arn) };
+        : { kind: 'found', items: mutes.value.filter((rule) => rule.resource !== undefined && ruleCoversRef(rule.resource, ref)) };
 
     return {
       content: [{ type: 'text', text: formatEventContext(event, related, matchingMutes, days) }]
@@ -2116,9 +2041,10 @@ class BluematadorMCPServer {
       };
     }
 
-    const notificationList = notifications.map(notification =>
-      `- ${notification.outboundType} (ID: ${notification.id})\n  Enabled: ${notification.enabled}\n  Success: ${notification.data.status.totalSuccess}, Errors: ${notification.data.status.totalError}`
-    ).join('\n\n');
+    const notificationList = notifications.map(notification => {
+      const target = describeNotificationTarget(notification.data as unknown as Record<string, unknown>);
+      return `- ${notification.outboundType}${target ? ` (${target})` : ''}, ID: ${notification.id}\n  Enabled: ${notification.enabled}\n  Success: ${notification.data.status.totalSuccess}, Errors: ${notification.data.status.totalError}`;
+    }).join('\n\n');
 
     return {
       content: [
@@ -2245,7 +2171,8 @@ class BluematadorMCPServer {
       } else {
         scheduleInfo = '\n  Schedule: Always active';
       }
-      return `- Rule ID: ${rule.id}\n  Hide: ${rule.hide}\n  Active: ${rule.active}\n  Resource: ${(rule.resource && rule.resource.arn) ? rule.resource.arn : 'All resources'}\n  Projects: ${rule.projects ? rule.projects.length : 0}\n  Regions: ${rule.regions ? rule.regions.length : 0}${scheduleInfo}`;
+      const named = `${rule.name ? `\n  Name: ${rule.name}` : ''}${rule.description ? `\n  Description: ${rule.description}` : ''}`;
+      return `- Rule ID: ${rule.id}${named}\n  Hide: ${rule.hide}\n  Active: ${rule.active}\n  Resource: ${rule.resource ? `${describeRef(rule.resource)} (${rule.resource.refType})` : 'All resources'}\n  Projects: ${rule.projects ? rule.projects.length : 0}\n  Regions: ${rule.regions ? rule.regions.length : 0}${scheduleInfo}`;
     }).join('\n\n');
 
     return {
@@ -2260,16 +2187,28 @@ class BluematadorMCPServer {
 
   private async handleCreateMuteRule(args: any): Promise<CallToolResult> {
     const { apiClient, accountId } = this.getApiClient();
-    const { hide, resource, projects, regions, schedule } = args;
+    const { hide, resource, projects, regions, schedule, name, description } = args;
+    const stored = resource ? storedRef(resource) : undefined;
+    if (stored) {
+      const fix = /[*?]/.test(resource.arn)
+        ? `Find its ${stored.refType} ref in get_mute_resources and pass that as resource.`
+        : `Pass resource ${JSON.stringify(stored)} instead.`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `A mute rule on this ARN would never apply: Blue Matador tracks this resource as a ${stored.refType} ref. ${fix}` }]
+      };
+    }
     const data: CreateMuteRuleData = {
       hide,
       resource,
       projects,
       regions,
-      schedule
+      schedule,
+      name,
+      description
     };
 
-    await apiClient.createMuteRule(accountId, data);
+    const created = await apiClient.createMuteRule(accountId, data);
 
     let scheduleInfo = '';
     if (schedule) {
@@ -2285,7 +2224,7 @@ class BluematadorMCPServer {
       content: [
         {
           type: 'text',
-          text: `Mute rule created successfully!\n\nDetails:\n- Hide events: ${hide}\n- Resource: ${(resource && resource.arn) ? resource.arn : 'All resources'}\n- Projects: ${projects ? projects.length : 0}\n- Regions: ${regions ? regions.length : 0}${scheduleInfo}`
+          text: `Mute rule created successfully!\n\nDetails:\n- Rule ID: ${created.id}${name ? `\n- Name: ${name}` : ''}${description ? `\n- Description: ${description}` : ''}\n- Hide events: ${hide}\n- Resource: ${resource ? `${describeRef(resource)} (${resource.refType})` : 'All resources'}\n- Projects: ${projects ? projects.length : 0}\n- Regions: ${regions ? regions.length : 0}${scheduleInfo}`
         }
       ]
     };
@@ -2658,7 +2597,7 @@ class BluematadorMCPServer {
     }
 
     const resourceList = result.resources.map(resource =>
-      `- ${resource.arn} (${resource.refType})`
+      `- ${describeRef(resource)} (${resource.refType})`
     ).join('\n');
 
     return {
@@ -2800,7 +2739,7 @@ class BluematadorMCPServer {
       // If service type is specified, also filter by it
       if (serviceType) {
         // Extract service type from ARN (e.g., arn:aws:sqs:... -> sqs)
-        const arnParts = resource.arn.split(':');
+        const arnParts = (resource.arn ?? '').split(':');
         const resourceServiceType = arnParts.length > 2 ? arnParts[2].toLowerCase() : '';
         const targetServiceType = serviceType.toLowerCase();
         return nameMatches && resourceServiceType === targetServiceType;

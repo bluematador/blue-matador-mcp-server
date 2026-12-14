@@ -118,7 +118,7 @@ Read-only.
 
 ## `get_event_context`
 
-Everything needed to act on one event: the event and its details, the affected resource (ARN, type, tags), other events on the same resource, and mute rules that cover it. Use this before investigating or fixing an alert.
+Everything needed to act on one event: the event and its details, the affected resource (ID, type, tags), other events on the same resource, and mute rules that cover it. Use this before investigating or fixing an alert.
 
 Read-only.
 
@@ -245,7 +245,9 @@ Destructive. Clients should ask before running it.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `hide` | boolean | yes | If true, hide events completely. If false, show but mute them. |
-| `resource` | object | no | Specific resource to mute (optional) |
+| `resource` | object | no | Specific resource to mute (optional). Pass the resource reference as get\_mute\_resources lists it: refType plus that type's fields, e.g. {"refType": "aws\_arn", "arn": "..."}, {"refType": "azure\_id", "id": "..."}, {"refType": "kube", "kind": "...", "uid": "..."} or {"refType": "ec2", "accountId": "...", "region": "...", "instanceId": "..."}. EC2 instances, EBS volumes and Route53 zones need their ec2, ebs or route53\_zone ref, not an ARN. aws\_arn and azure\_id values may use \* and ? wildcards. |
+| `name` | string | no | Short name for the rule (optional) |
+| `description` | string | no | Why the rule exists (optional) |
 | `projects` | string[] | no | Project IDs to apply mute rule to (optional) |
 | `regions` | string[] | no | AWS/Azure regions to apply mute rule to (optional) |
 | `schedule` | object | no | Schedule for when the mute rule is active (optional). If omitted, the rule is always active. |

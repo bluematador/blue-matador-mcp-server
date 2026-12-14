@@ -27,6 +27,7 @@ import {
   EventCounts,
   MuteRule,
   CreateMuteRuleData,
+  ResourceRef,
   MuteOptions
 } from './types.js';
 
@@ -62,8 +63,7 @@ export class BluematadorApiClient {
             method: error.config.method,
             baseURL: error.config.baseURL
           } : undefined,
-          code: error.code,
-          stack: error.stack
+          code: error.code
         };
         return Promise.reject(enhancedError);
       }
@@ -423,8 +423,9 @@ export class BluematadorApiClient {
     return response.data;
   }
 
-  async createMuteRule(accountId: string, data: CreateMuteRuleData): Promise<void> {
-    await this.client.post(`/ma/api/accounts/${accountId}/mutes`, data);
+  async createMuteRule(accountId: string, data: CreateMuteRuleData): Promise<MuteRule> {
+    const response: AxiosResponse<MuteRule> = await this.client.post(`/ma/api/accounts/${accountId}/mutes`, data);
+    return response.data;
   }
 
   async deleteMuteRule(accountId: string, muteId: string): Promise<void> {
@@ -442,7 +443,7 @@ export class BluematadorApiClient {
     return response.data;
   }
 
-  async getMuteResources(accountId: string, page?: number, pageSize?: number): Promise<{ resources: Array<{ arn: string, refType: string }> }> {
+  async getMuteResources(accountId: string, page?: number, pageSize?: number): Promise<{ resources: ResourceRef[] }> {
     const params: any = {};
     if (page !== undefined) params.page = page;
     if (pageSize !== undefined) params.pageSize = pageSize;
