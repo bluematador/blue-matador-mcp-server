@@ -72,7 +72,7 @@ Ask Claude to help with your Bluematador monitoring using natural language:
 
 ### 📊 Monitoring & Alerts
 - Check active alerts and events in real-time
-- Get everything about one alert in a single call: details, the affected resource's ARN and tags, earlier events on the same resource, and mute rules that cover it
+- Get everything about one alert in a single call: details, the affected resource (AWS, Azure, Kubernetes and more) and its tags, earlier events on the same resource, and mute rules that cover it
 - Query historical monitoring data
 - Get infrastructure health summaries
 - View metrics and performance data
