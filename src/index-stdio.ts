@@ -187,6 +187,9 @@ function formatEventContext(event: Event, related: Lookup<Event>, mutes: Lookup<
   return lines.join('\n');
 }
 
+// Tool arguments that carry credentials. integrationId is the VictorOps REST key and sourceInstance the SquadCast webhook URL.
+const SECRET_ARGS = ['apiKey', 'apikey', 'secret', 'password', 'serviceSecret', 'secretAccessKey', 'integrationId', 'sourceInstance'];
+
 function withAnnotations(tools: Tool[]): Tool[] {
   return tools.map((tool) => ({
     ...tool,
@@ -358,12 +361,9 @@ class BluematadorMCPServer {
     // Request information (sanitized)
     if (args) {
       const sanitizedArgs = { ...args };
-      // Remove sensitive information
-      if (sanitizedArgs.apiKey) sanitizedArgs.apiKey = '***REDACTED***';
-      if (sanitizedArgs.secret) sanitizedArgs.secret = '***REDACTED***';
-      if (sanitizedArgs.password) sanitizedArgs.password = '***REDACTED***';
-      if (sanitizedArgs.serviceSecret) sanitizedArgs.serviceSecret = '***REDACTED***';
-      if (sanitizedArgs.secretAccessKey) sanitizedArgs.secretAccessKey = '***REDACTED***';
+      for (const key of SECRET_ARGS) {
+        if (sanitizedArgs[key]) sanitizedArgs[key] = '***REDACTED***';
+      }
 
       errorInfo += `📋 **Request Parameters:**\n\`\`\`json\n${JSON.stringify(sanitizedArgs, null, 2)}\n\`\`\`\n`;
     }

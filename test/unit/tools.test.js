@@ -159,6 +159,30 @@ test('API failures come back as tool results the model can read', async (t) => {
   assert.match(result.content[0].text, /HTTP Status:\*\* 404/);
 });
 
+test('API failures do not echo credentials from the tool arguments', async (t) => {
+  const api = await startApiStub({});
+  t.after(api.close);
+
+  const client = await connectClient(t, new BluematadorMCPServer(API_KEY, ACCOUNT_ID, api.baseUrl));
+  const calls = {
+    create_opsgenie_notification: { name: 'ops', apikey: 'opsgenie-secret', severities: ['alert'] },
+    create_victorops_notification: { name: 'vo', integrationId: 'victorops-secret', routingKey: 'team-a', severities: ['alert'] },
+    create_squadcast_notification: { name: 'sc', sourceInstance: 'https://api.squadcast.com/v2/incidents/api/squadcast-secret', severities: ['alert'] },
+    create_pagerduty_notification: { name: 'pd', account: 'acme', serviceName: 'svc', serviceSecret: 'pagerduty-secret', severities: ['alert'] },
+    create_sns_notification: { name: 'sns', topicArn: 'arn:aws:sns:us-east-1:1:t', accessKeyId: 'AKIA', secretAccessKey: 'sns-secret', severities: ['alert'] },
+    create_servicenow_notification: { name: 'sn', instanceName: 'acme', username: 'bm', password: 'servicenow-secret', severities: ['alert'] },
+  };
+
+  for (const [name, args] of Object.entries(calls)) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true, name);
+    assert.match(result.content[0].text, /REDACTED/, name);
+    for (const value of Object.values(args).filter((v) => typeof v === 'string' && v.endsWith('secret'))) {
+      assert.ok(!result.content[0].text.includes(value), `${name} leaks ${value}`);
+    }
+  }
+});
+
 test('parameter errors from a tool come back as tool results too', async (t) => {
   const api = await startApiStub({ [`GET /ma/accounts/${ACCOUNT_ID}/mutes/options/monitors`]: { monitors: { SQS: ['queue.depth.high'] } } });
   t.after(api.close);
