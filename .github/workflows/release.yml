@@ -45,7 +45,7 @@ jobs:
 
             ### NPM (Recommended)
             ```bash
-            npm install -g bluematador-mcp-server
+            npm install -g blue-matador-mcp-server
             ```
 
             ### Manual Installation

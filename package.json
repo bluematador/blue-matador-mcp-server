@@ -1,6 +1,6 @@
 {
   "name": "blue-matador-mcp-server",
-  "version": "1.0.10",
+  "version": "2.0.0",
   "description": "Connect Bluematador monitoring to Claude Desktop and Claude Code via MCP server",
   "type": "module",
   "main": "dist/index.js",

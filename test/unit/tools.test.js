@@ -50,6 +50,13 @@ test('lists the tools the server registers', async (t) => {
   assert.ok(names.includes('create_mute_rule'));
 });
 
+test('reports the package.json version in the handshake', async (t) => {
+  const client = await connectClient(t, new BluematadorMCPServer(API_KEY, ACCOUNT_ID, 'http://127.0.0.1:1'));
+  const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+
+  assert.equal(client.getServerVersion().version, version);
+});
+
 test('annotates every tool with hints that match its verb', async (t) => {
   const client = await connectClient(t, new BluematadorMCPServer(API_KEY, ACCOUNT_ID, 'http://127.0.0.1:1'));
   const { tools } = await client.listTools();

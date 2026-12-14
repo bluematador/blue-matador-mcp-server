@@ -5,10 +5,9 @@
 
 # Set environment variables
 export NODE_ENV=production
-export PATH="/Users/jsarrelli/.nvm/versions/node/v18.18.0/bin:$PATH"
-
-# Change to the correct directory
-cd "$(dirname "$0")"
+# Run from the repository root
+cd "$(dirname "$0")/../.."
 
 # Start the server
-exec /Users/jsarrelli/.nvm/versions/node/v18.18.0/bin/node dist/index.js
+# Requires Node.js 20 or newer on PATH
+exec node dist/index.js
